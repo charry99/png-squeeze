@@ -4,12 +4,12 @@
 // orders, grey, grey+alpha, RGB, RGBA, and a tRNS-keyed form when one transparent value covers
 // every non-opaque pixel) against the PNG filter choices (each fixed filter, the minimum-sum and
 // fewest-pairs heuristics, and brute force: each row's five filter trials compressed after the
-// 32 KiB written before it), weighing each with zlib at level 6. The winning filtered data is then
-// deflated three ways — zlib level 9 under two strategies and an optimal-parse deflate of its own
-// (hash-chain match finding, a shortest-path parse under Huffman costs refined over a few
-// iterations, package-merge code lengths, optional block splitting) — and the smallest stream
-// wins. Everything is a fixed amount of work per image: no clock is read, so two runs write the
-// same bytes.
+// 32 KiB written before it), weighing each with a quick zlib pass. The winning filtered data is
+// then deflated three ways — zlib level 9 under two strategies and an optimal-parse deflate of
+// its own (hash-chain match finding, a shortest-path parse under Huffman costs, package-merge
+// code lengths) — and the smallest stream wins. Work is budgeted by input size, never by the
+// clock: the expensive passes (brute-force filtering, optimal parsing) run only under fixed
+// size caps, so a run finishes in seconds and two runs write the same bytes.
 
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, copyFileSync } from 'node:fs';
@@ -102,9 +102,9 @@ function readPng(bytes) {
     } else throw new Error('bad filter type');
   }
   const n = width * height;
+  if (colourType === 6) return { width, height, rgba: samples }; // samples already are RGBA
   const rgba = new Uint8Array(n * 4);
-  if (colourType === 6) rgba.set(samples);
-  else if (colourType === 2) {
+  if (colourType === 2) {
     const key = trns === null ? -1 : (trns[1] << 16) | (trns[3] << 8) | trns[5];
     for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) {
       rgba[d] = samples[s]; rgba[d + 1] = samples[s + 1]; rgba[d + 2] = samples[s + 2];
@@ -272,7 +272,7 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance', 'first']) forms.push(paletteForm(rgba, colours, order));
+    for (const order of ['count', 'luminance']) forms.push(paletteForm(rgba, colours, order));
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -329,16 +329,18 @@ function pairsOf(row, seen, stamp) {
 }
 
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+const BRUTE_LEVEL = 1;
 
 /**
  * The filtered raw data for `samples` under `choice`: a filter type 0..4 for every row, 'minsum'
  * (least signed sum), 'pairs' (fewest distinct byte pairs) or 'brute' (each row's five trials
  * deflated after the 32 KiB written before it; the smallest kept). Lower type wins a tie.
+ * `rows` caps how many rows are produced (screening ranks forms on a prefix of the image).
+ * `into` reuses a caller-owned buffer of the right size instead of allocating a fresh one.
  */
-function filtered(samples, width, height, bpp, choice) {
+function filtered(samples, width, height, bpp, choice, rows = height, into = null) {
   const stride = width * bpp;
-  const raw = new Uint8Array(height * (stride + 1));
+  const raw = into !== null && into.length === rows * (stride + 1) ? into : new Uint8Array(rows * (stride + 1));
   const trial = Array.from({ length: 5 }, (_, t) => {
     const row = new Uint8Array(stride + 1);
     row[0] = t;
@@ -346,7 +348,7 @@ function filtered(samples, width, height, bpp, choice) {
   });
   const seen = new Uint32Array(65536);
   let stamp = 0;
-  for (let y = 0; y < height; y++) {
+  for (let y = 0; y < rows; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
@@ -399,17 +401,16 @@ for (let s = 0; s < 30; s++) {
  * Matches at every position, by hash chains over 3-byte sequences: the longest match, and the
  * smallest-distance matches reaching length 6 and 24 (the walk goes newest first, so the first
  * candidate reaching a threshold holds its smallest distance). The shorter, nearer matches are
- * what let the parse trade length for a cheaper distance code.
+ * what let the parse trade length for a cheaper distance code. Each (length, distance) pair is
+ * packed into one Int32 — length in the low 9 bits, distance above — so the three tables cost
+ * 12 bytes per input byte instead of 24.
  */
 function findMatches(data, maxChain) {
   const n = data.length;
-  const lengths = new Int32Array(n);
-  const dists = new Int32Array(n);
-  const lenS = new Int32Array(n);
-  const distS = new Int32Array(n);
-  const lenM = new Int32Array(n);
-  const distM = new Int32Array(n);
-  if (n < 3) return { lengths, dists, lenS, distS, lenM, distM };
+  const main = new Int32Array(n);
+  const subS = new Int32Array(n);
+  const subM = new Int32Array(n);
+  if (n < 3) return { main, subS, subM };
   const HASH_BITS = 15;
   const HASH_SIZE = 1 << HASH_BITS;
   const head = new Int32Array(HASH_SIZE).fill(-1);
@@ -429,13 +430,16 @@ function findMatches(data, maxChain) {
     let mLen = 0, mDist = 0; // smallest distance reaching length 24
     // The match at i-1, shifted by one, is a match here too: seed with it so the chain
     // walk's quick reject has a high bar from the start.
-    if (i > 0 && lengths[i - 1] > 3) {
-      bestLen = Math.min(lengths[i - 1] - 1, maxLen);
-      bestDist = dists[i - 1];
+    if (i > 0 && (main[i - 1] & 511) > 3) {
+      bestLen = Math.min((main[i - 1] & 511) - 1, maxLen);
+      bestDist = main[i - 1] >>> 9;
       if (bestLen >= 6) { sLen = bestLen; sDist = bestDist; }
       if (bestLen >= 24) { mLen = bestLen; mDist = bestDist; }
     }
-    let cand = prev[i];
+    // Inside a long run the seed already holds a long match at a cheap distance; walking
+    // the chain for a marginally longer one costs far more than it can save, so those
+    // positions keep the seed and skip the walk. (Deterministic: a function of the data.)
+    let cand = bestLen >= 32 && bestDist <= 4096 ? -1 : prev[i];
     let chain = 0;
     let limit = maxChain;
     while (cand >= 0 && chain < limit) {
@@ -453,21 +457,18 @@ function findMatches(data, maxChain) {
           bestLen = len;
           bestDist = dist;
           if (len >= maxLen) break;
-          if (len >= 128) break;
-          if (len >= 32 && limit > 32) limit = 32;
+          if (len >= 64) break;
+          if (len >= 16 && limit > 8) limit = 8;
         }
       }
       cand = prev[cand];
       chain++;
     }
-    if (bestLen >= 3) {
-      lengths[i] = bestLen;
-      dists[i] = bestDist;
-    }
-    if (sLen >= 6 && sDist !== bestDist) { lenS[i] = sLen; distS[i] = sDist; }
-    if (mLen >= 24 && mDist !== bestDist && mDist !== sDist) { lenM[i] = mLen; distM[i] = mDist; }
+    if (bestLen >= 3) main[i] = bestLen | (bestDist << 9);
+    if (sLen >= 6 && sDist !== bestDist) subS[i] = sLen | (sDist << 9);
+    if (mLen >= 24 && mDist !== bestDist && mDist !== sDist) subM[i] = mLen | (mDist << 9);
   }
-  return { lengths, dists, lenS, distS, lenM, distM };
+  return { main, subS, subM };
 }
 
 /** Length-limited Huffman code lengths (package-merge), at most maxBits; 0 for unused symbols. */
@@ -533,7 +534,7 @@ const STATIC_DIST = new Int32Array(32).fill(5);
  */
 function optimalParse(data, matches, litlenLen, distLen) {
   const n = data.length;
-  const { lengths, dists, lenS, distS, lenM, distM } = matches;
+  const { main, subS, subM } = matches;
   const cost = new Float64Array(n + 1);
   const choiceLen = new Int32Array(n); // 0 = literal
   const choiceDist = new Int32Array(n);
@@ -553,18 +554,18 @@ function optimalParse(data, matches, litlenLen, distLen) {
     let best = litlenLen[data[i]] + cost[i + 1];
     let bestLen = 0;
     let bestDist = 0;
-    const maxLen = lengths[i];
+    const maxLen = main[i] & 511;
     if (maxLen >= 3) {
-      const dist = dists[i];
+      const dist = main[i] >>> 9;
       const dc = distCost[dist];
-      // Candidate lengths: every length up to 32, then each length-symbol boundary, then the max.
-      const upTo = Math.min(maxLen, 32);
+      // Candidate lengths: every length up to 16, then each length-symbol boundary, then the max.
+      const upTo = Math.min(maxLen, 16);
       for (let len = 3; len <= upTo; len++) {
         const c = lenCost[len] + dc + cost[i + len];
         if (c < best) { best = c; bestLen = len; bestDist = dist; }
       }
-      if (maxLen > 32) {
-        for (let s = 10; s < 29; s++) {
+      if (maxLen > 16) {
+        for (let s = 8; s < 29; s++) {
           const len = LENGTH_BASE[s];
           if (len > maxLen) break;
           const c = lenCost[len] + dc + cost[i + len];
@@ -576,17 +577,18 @@ function optimalParse(data, matches, litlenLen, distLen) {
       // The nearer matches: shorter, but their distance code is cheaper. Their candidate
       // lengths are the short range, the symbol boundaries and their own length.
       for (let p = 0; p < 2; p++) {
-        const pLen = p === 0 ? lenM[i] : lenS[i];
+        const packed = p === 0 ? subM[i] : subS[i];
+        const pLen = packed & 511;
         if (pLen < 3) continue;
-        const pDist = p === 0 ? distM[i] : distS[i];
+        const pDist = packed >>> 9;
         const pdc = distCost[pDist];
-        const pUpTo = Math.min(pLen, 16);
+        const pUpTo = Math.min(pLen, 8);
         for (let len = 3; len <= pUpTo; len++) {
           const c = lenCost[len] + pdc + cost[i + len];
           if (c < best) { best = c; bestLen = len; bestDist = pDist; }
         }
-        if (pLen > 16) {
-          for (let s = 8; s < 29; s++) {
+        if (pLen > 8) {
+          for (let s = 6; s < 29; s++) {
             const len = LENGTH_BASE[s];
             if (len > pLen) break;
             const c = lenCost[len] + pdc + cost[i + len];
@@ -793,9 +795,6 @@ function optimalDeflate(data, iterations, maxChain) {
   parse = optimalParse(data, matches, litLen, distLen);
   const candidates = [
     emitDeflate(data, parse, Infinity),
-    emitDeflate(data, parse, 1 << 17),
-    emitDeflate(data, parse, 1 << 18),
-    emitDeflate(data, parse, 1 << 19),
     emitStatic(parse),
   ];
   let best = candidates[0];
@@ -813,64 +812,101 @@ function optimalDeflate(data, iterations, maxChain) {
 }
 
 // ---------------------------------------------------------------- the squeeze
-const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+// Screening only ranks candidates — the winner is re-deflated at full strength afterwards —
+// so a level-1 pass is plenty and several times faster than level 6.
+const SCREEN = { level: 1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+
+// Brute-force filtering deflates five trials per row; worth it on small filtered data
+// (palette screenshots, where it earns its keep), far too slow on multi-megabyte photo data.
+const BRUTE_MAX = 4 << 20;
 
 const chunkBytes = (form) => (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
 /** The smallest stream for this filtered data: zlib level 9 (two strategies) vs the optimal parse. */
-function bestStream(data) {
+function bestStream(data, precomputed) {
   let best = null;
   const consider = (buf) => {
     const u = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
     if (best === null || u.length < best.length) best = u;
   };
-  consider(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
-  consider(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
+  // The brute/cheap face-off already deflated this data at level 9 under the default
+  // strategy; when that stream is handed over, do not pay for the same deflate twice.
+  if (precomputed) consider(precomputed);
+  else consider(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
+  // A second level-9 pass under the filtered strategy earns little on very large data,
+  // where each pass costs seconds; past 16 MiB the default strategy stands alone.
+  if (data.length <= (16 << 20)) consider(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
   if (data.length <= (1 << 20)) consider(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_RLE }));
-  // Fixed work budget by size: bigger inputs get a shorter match chain and one fewer
-  // cost-model refinement round.
-  const iterations = data.length <= (1 << 20) ? 3 : 2;
-  const maxChain = data.length <= (1 << 20) ? 96 : 64;
-  try {
-    consider(optimalDeflate(data, iterations, maxChain));
-  } catch {
-    // The zlib streams above stand.
+  // Fixed work budget by size: the optimal parse runs only up to 2 MiB of filtered data (past
+  // that its match and parse tables alone would strain memory), and only when zlib already
+  // compresses the data below a fifth of its size — that is where matches are plentiful and
+  // choosing between them pays; on photo-like data zlib level 9 already wins and the parse
+  // would be seconds spent for nothing. One cost-model refinement round, short match chain.
+  if (data.length <= (2 << 20) && best.length * 5 < data.length) {
+    const maxChain = data.length <= (1 << 20) ? 16 : 8;
+    try {
+      consider(optimalDeflate(data, 1, maxChain));
+    } catch {
+      // The zlib streams above stand.
+    }
   }
   return best;
 }
 
 /** The smallest PNG of this image the trials find. */
 function squeeze(rgba, width, height) {
-  // Pick the form: every form weighed under the minimum-sum filter at level 6 (forms differ
-  // by bytes per pixel, so one representative choice ranks them reliably); palette forms also
-  // get the unfiltered trial, under which their entry order matters most.
+  // Pick the form: every form weighed under the minimum-sum filter by the quick screen (forms
+  // differ by bytes per pixel, so one representative choice ranks them reliably); palette forms
+  // also get the unfiltered trial, under which their entry order matters most. The screen
+  // filters and deflates only the first 512 rows — the same pixels for every form, so the
+  // ranking stays comparable while the cost stops growing with image height.
   let bestForm = null;
   let bestFormBytes = Infinity;
+  const screenRows = Math.min(height, 512);
   for (const form of formsOf(rgba)) {
     const formChoices = form.bpp === 1 ? [0, 'minsum'] : ['minsum'];
     for (const choice of formChoices) {
-      const data = filtered(form.samples, width, height, form.bpp, choice);
+      const data = filtered(form.samples, width, height, form.bpp, choice, screenRows);
       const bytes = deflateSync(data, SCREEN).length + chunkBytes(form);
       if (bytes < bestFormBytes) { bestFormBytes = bytes; bestForm = form; }
     }
   }
-  // Pick the filtered data: the winning form under the cheap filter choices and brute force,
-  // weighed at level 6; the best cheap data and the brute data then face off at level 9, and
-  // the winner goes through the full deflate contest. (Brute force optimises for a zlib cost
-  // model, which does not always agree with the optimal parse, so both are kept in play.)
-  const cheapChoices = [0, 1, 2, 3, 4, 'minsum', 'pairs'];
+  // Pick the filtered data: the winning form under the cheap filter choices (and brute force,
+  // when the data is small enough), weighed by the quick screen; the best cheap data and the
+  // brute data then face off at level 9, and the winner goes through the full deflate contest.
+  // (Brute force optimises for a zlib cost model, which does not always agree with the optimal
+  // parse, so both are kept in play when brute runs.)
+  // Each choice costs a full filtering pass (the heuristics try all five filters per row),
+  // so the choice list shrinks as the data grows: past 4 MiB the two choices that almost
+  // never win there go, and past 16 MiB only fixed Paeth and the minimum-sum heuristic stay.
+  const rawLen = height * (width * bestForm.bpp + 1);
+  const cheapChoices = rawLen <= (4 << 20) ? [0, 1, 2, 3, 4, 'minsum', 'pairs']
+    : rawLen <= (16 << 20) ? [0, 1, 2, 4, 'minsum']
+    : [4, 'minsum'];
   let cheapData = null;
   let cheapBytes = Infinity;
+  // Losing candidates' buffers are recycled as the next trial's scratch, so at most two
+  // filtered buffers (the best so far and the scratch) are ever alive at once.
+  let scratch = null;
   for (const choice of cheapChoices) {
-    const data = filtered(bestForm.samples, width, height, bestForm.bpp, choice);
+    const data = filtered(bestForm.samples, width, height, bestForm.bpp, choice, height, scratch);
     const bytes = deflateSync(data, SCREEN).length;
-    if (bytes < cheapBytes) { cheapBytes = bytes; cheapData = data; }
+    if (bytes < cheapBytes) { cheapBytes = bytes; cheapData = data; scratch = null; }
+    else scratch = data;
   }
-  const bruteData = filtered(bestForm.samples, width, height, bestForm.bpp, 'brute');
-  const zCheap = deflateSync(cheapData, { level: 9, memLevel: 9 });
-  const zBrute = deflateSync(bruteData, { level: 9, memLevel: 9 });
-  const data = zBrute.length < zCheap.length ? bruteData : cheapData;
-  const idat = bestStream(data);
+  let data = cheapData;
+  let precomputed = null;
+  // Brute force earns its keep only where the data already compresses hard (palette-like
+  // screenshots): on photo-like data the per-row trials cost seconds and the face-off picks
+  // the cheap data anyway. The level-1 screen ratio predicts that, so gate on it.
+  if (cheapData.length <= BRUTE_MAX && cheapBytes * 4 < cheapData.length) {
+    const bruteData = filtered(bestForm.samples, width, height, bestForm.bpp, 'brute');
+    const zCheap = deflateSync(cheapData, { level: 9, memLevel: 9 });
+    const zBrute = deflateSync(bruteData, { level: 9, memLevel: 9 });
+    if (zBrute.length < zCheap.length) { data = bruteData; precomputed = zBrute; }
+    else precomputed = zCheap;
+  }
+  const idat = bestStream(data, precomputed);
   return writePng(width, height, bestForm.colourType, bestForm.plte, bestForm.trns, idat);
 }
 
